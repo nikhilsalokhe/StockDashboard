@@ -1,10 +1,10 @@
 """
-Stock Analysis Dashboard v6: Intraday + Short-term + Long-term
+Stock Analysis Dashboard v9: analysis + scanner with time frames and price range
 
 Setup:
     python -m pip install --upgrade streamlit yfinance pandas numpy scikit-learn plotly feedparser vaderSentiment
 Run:
-    python -m streamlit run stock_dashboard_v6.py
+    python -m streamlit run stock_dashboard_v9.py
 
 Tickers: NSE -> RELIANCE.NS | BSE -> 500325.BO | US -> AAPL
 Best used AFTER market close (3:30 PM IST) so the last candle is complete.
@@ -31,7 +31,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
-st.set_page_config(page_title="Stock Analysis Dashboard v6", layout="wide")
+st.set_page_config(page_title="Stock Analysis Dashboard v9", layout="wide")
 
 CACHE_DIR = Path(__file__).parent / ".stock_cache"
 CACHE_DIR.mkdir(exist_ok=True)
@@ -1364,13 +1364,621 @@ def render_longterm(ticker, name):
                "Not SEBI-registered investment advice.")
 
 
+# ======================= SCANNER: DATA + LOGIC =======================
+PAGE_ANALYZE = "📊 Analyze one stock"
+PAGE_SCAN = "🔍 Scan & rank many stocks"
+
+# Large, liquid NSE stocks (list changes over time; any symbol that fails is skipped and reported)
+NIFTY50 = ["RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "BHARTIARTL", "ITC", "SBIN", "LT",
+           "HINDUNILVR", "KOTAKBANK", "AXISBANK", "BAJFINANCE", "MARUTI", "SUNPHARMA", "M&M", "NTPC",
+           "ULTRACEMCO", "TITAN", "ONGC", "POWERGRID", "ASIANPAINT", "WIPRO", "HCLTECH", "ADANIENT",
+           "ADANIPORTS", "COALINDIA", "TATASTEEL", "JSWSTEEL", "BAJAJFINSV", "NESTLEIND", "TECHM",
+           "GRASIM", "HINDALCO", "INDUSINDBK", "CIPLA", "DRREDDY", "EICHERMOT", "APOLLOHOSP", "BPCL",
+           "TATACONSUM", "BRITANNIA", "HEROMOTOCO", "SBILIFE", "HDFCLIFE", "SHRIRAMFIN", "TRENT", "BEL"]
+
+
+def to_symbol(s: str) -> str:
+    s = s.strip().upper()
+    return s if (not s or "." in s or s.startswith("^")) else s + ".NS"
+
+
+def short_name(t: str) -> str:
+    return t.replace(".NS", "").replace(".BO", "")
+
+
+def _batch_download(tickers, **kw):
+    for i in range(3):
+        try:
+            raw = yf.download(list(tickers), group_by="ticker", auto_adjust=True, progress=False,
+                              threads=True, timeout=60, **kw)
+            if raw is not None and not raw.empty:
+                return raw
+        except Exception:
+            pass
+        time.sleep(2 * (i + 1))
+    return pd.DataFrame()
+
+
+def _split_batch(raw, tickers):
+    out = {}
+    if raw is None or raw.empty:
+        return out
+    if isinstance(raw.columns, pd.MultiIndex):
+        lvl0 = set(raw.columns.get_level_values(0))
+        for t in tickers:
+            if t in lvl0:
+                df = raw[t].dropna(how="all")
+                if not df.empty:
+                    out[t] = df
+    elif len(tickers) == 1:
+        out[tickers[0]] = raw
+    return out
+
+
+def _clean_ohlc(df, daily=False):
+    df = df.copy()
+    idx = pd.to_datetime(df.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    df.index = idx.normalize() if daily else idx
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df = df[(df["Close"] > 0) & (df["High"] >= df["Low"])]
+    if "Volume" not in df:
+        df["Volume"] = 0
+    df["Volume"] = df["Volume"].fillna(0)
+    return df
+
+
+def _pct(x):
+    return np.nan if x is None else float(x) * 100
+
+
+@st.cache_data(ttl=600, show_spinner="Scanning stocks, this can take about a minute...")
+def scan_intraday(tickers: tuple, interval: str, thr: float, cost_pct: float):
+    data = _split_batch(_batch_download(tickers, period="59d", interval=interval), tickers)
+    if not data:
+        raise RuntimeError("no data")  # failures are not cached
+    rows, failed = [], []
+    for t in tickers:
+        try:
+            df = _clean_ohlc(data[t])
+            if len(df) < 300:
+                raise ValueError("too short")
+            d = intraday_features(df, interval)
+            v = d.dropna(subset=["score"])
+            plan = intraday_plan(v.iloc[-1], thr)
+            last_day = d["day"].iloc[-1]
+            prev_close = d.loc[d["day"] < last_day, "Close"].iloc[-1]
+            tr, bs = intraday_backtest(d, thr, cost_pct / 100)
+            row = {"Ticker": t, "Stock": short_name(t), "Price": plan["price"],
+                   "Today (%)": (plan["price"] / prev_close - 1) * 100,
+                   "Action": plan["action"], "Score": plan["score"],
+                   "2-month move (%)": (d["Close"].iloc[-1] / d["Close"].iloc[0] - 1) * 100,
+                   "Trades": 0, "Win rate (%)": np.nan, "Avg per trade (%)": np.nan,
+                   "Backtest return (%)": np.nan, "Profit factor": np.nan, "Profitable": False}
+            if bs:
+                pf = min(bs["pf"], 99.0)
+                row.update({"Trades": bs["n"], "Win rate (%)": bs["win"] * 100,
+                            "Avg per trade (%)": bs["avg"] * 100, "Backtest return (%)": bs["total"] * 100,
+                            "Profit factor": pf,
+                            "Profitable": bool(bs["n"] >= 10 and bs["total"] > 0 and pf > 1.2)})
+            rows.append(row)
+        except Exception:
+            failed.append(t)
+    if not rows:
+        raise RuntimeError("no rows")
+    return pd.DataFrame(rows), failed
+
+
+def _fund_one(t):
+    try:
+        info = yf.Ticker(t).info or {}
+        keys = ["sector", "trailingPE", "returnOnEquity", "debtToEquity", "profitMargins",
+                "revenueGrowth", "earningsGrowth"]
+        return t, {k: info.get(k) for k in keys}
+    except Exception:
+        return t, {}
+
+
+@st.cache_data(ttl=3600, show_spinner="Scanning stocks, this can take a minute or two...")
+def scan_longterm(tickers: tuple, with_fund: bool):
+    data = _split_batch(_batch_download(tickers, period="10y", interval="1d"), tickers)
+    if not data:
+        raise RuntimeError("no data")
+    ctx, _, _ = safe_context(10)
+    nifty = ctx["nifty"].dropna() if (not ctx.empty and "nifty" in ctx) else None
+    funds = {}
+    if with_fund:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for t, f in ex.map(_fund_one, list(data.keys())):
+                funds[t] = f
+    rows, failed = [], []
+    for t in tickers:
+        try:
+            close = _clean_ohlc(data[t], daily=True)["Close"]
+            if len(close) < 300:
+                raise ValueError("too short")
+            s = long_term_stats(close, nifty)
+            checks, ratio, n = long_term_checks(s, funds.get(t, {}))
+            rating = "ACCUMULATE" if ratio >= 0.5 else "HOLD" if ratio >= 0.15 else "AVOID"
+            grown = None
+            if len(close) > 1261:
+                grown = 100000 * close.iloc[-1] / close.iloc[-1261]
+            rows.append({"Ticker": t, "Stock": short_name(t), "Price": s["price"], "Rating": rating,
+                         "Score": (ratio + 1) / 2 * 100, "1-year (%)": _pct(s["cagr1"]),
+                         "3-year / yr (%)": _pct(s["cagr3"]), "5-year / yr (%)": _pct(s["cagr5"]),
+                         "1 lakh grew to": np.nan if grown is None else grown,
+                         "Worst fall (%)": s["max_dd"] * 100, "Below high (%)": s["from_ath"] * 100,
+                         "Above 200-day avg": "Yes" if s["price"] > s["sma200"] else "No",
+                         "Beat Nifty (1y)": ("Yes" if s["rel1"] > 0 else "No") if s["rel1"] is not None else "n/a",
+                         "Past 1-yr hit rate (%)": float((close.pct_change(252).dropna() > 0).mean() * 100),
+                         "Past median 1-yr (%)": float(close.pct_change(252).dropna().median() * 100)})
+        except Exception:
+            failed.append(t)
+    if not rows:
+        raise RuntimeError("no rows")
+    return pd.DataFrame(rows), failed
+
+
+# ======================= PRICE RANGE FILTER =======================
+EXTRA_NSE = ["AMBUJACEM", "BANKBARODA", "BOSCHLTD", "CANBK", "CHOLAFIN", "COLPAL", "DABUR", "DLF", "DIVISLAB",
+             "GAIL", "GODREJCP", "HAVELLS", "ICICIPRULI", "IOC", "INDIGO", "IRCTC", "IRFC", "JINDALSTEL", "LICI",
+             "LODHA", "MARICO", "MOTHERSON", "NAUKRI", "PFC", "PIDILITIND", "PNB", "RECLTD", "SBICARD", "SHREECEM",
+             "SIEMENS", "SRF", "TORNTPHARM", "TVSMOTOR", "UNITDSPR", "VEDL", "ZYDUSLIFE", "HAL", "BHARATFORG",
+             "ADANIGREEN", "ADANIPOWER", "ATGL", "DMART", "ETERNAL", "JIOFIN", "NHPC", "SJVN", "IDFCFIRSTB",
+             "YESBANK", "FEDERALBNK", "BANDHANBNK", "AUBANK", "PETRONET", "IDEA", "SUZLON", "BHEL", "NMDC", "SAIL",
+             "IEX", "TATAPOWER", "TATAELXSI", "TATACOMM", "LTIM", "MPHASIS", "PERSISTENT", "COFORGE", "POLYCAB",
+             "CUMMINSIND", "ASHOKLEY", "BALKRISIND", "BERGEPAINT", "VOLTAS", "CROMPTON", "DIXON", "ASTRAL",
+             "SUPREMEIND", "APLAPOLLO", "JSWENERGY", "RVNL", "IRB", "NBCC", "HUDCO", "IOB", "UCOBANK",
+             "CENTRALBK", "BANKINDIA", "IDBI", "DELHIVERY", "NATIONALUM", "HINDCOPPER", "GRANULES", "AUROPHARMA",
+             "LUPIN", "BIOCON", "ALKEM", "MANKIND", "MAXHEALTH", "FORTIS", "LAURUSLABS", "GLENMARK", "CONCOR",
+             "GODREJPROP", "OBEROIRLTY", "PRESTIGE", "PHOENIXLTD", "MUTHOOTFIN", "MANAPPURAM", "LICHSGFIN",
+             "M&MFIN", "BAJAJ-AUTO", "HINDPETRO", "OIL", "MGL", "IGL", "GUJGASLTD", "PAYTM", "NYKAA", "POLICYBZR",
+             "ZEEL", "RPOWER", "JPPOWER", "NCC", "KPITTECH", "CDSL", "BSE", "ANGELONE", "ABCAPITAL", "PEL",
+             "RBLBANK", "KARURVYSYA", "CUB", "SOUTHBANK", "TATACHEM", "UPL", "PIIND", "DEEPAKNTR", "NAVINFLUOR",
+             "AARTIIND", "ESCORTS", "EXIDEIND", "AMARAJABAT", "APOLLOTYRE", "CEATLTD", "MRF", "PAGEIND"]
+WIDE_LIST = list(dict.fromkeys(NIFTY50 + EXTRA_NSE))
+
+MAX_SCAN = 60
+PRICE_PRESETS = {
+    "Any price (no filter)": None,
+    "Under ₹100": (0, 100),
+    "₹100 to ₹500": (100, 500),
+    "₹500 to ₹1,000": (500, 1000),
+    "₹1,000 to ₹3,000": (1000, 3000),
+    "₹3,000 to ₹10,000": (3000, 10000),
+    "Above ₹10,000": (10000, 1e12),
+    "Custom range": "custom",
+}
+
+
+@st.cache_data(ttl=600, show_spinner="Checking current prices of all stocks...")
+def fetch_last_prices(tickers: tuple):
+    data = _split_batch(_batch_download(tickers, period="10d", interval="1d"), tickers)
+    if not data:
+        raise RuntimeError("no data")
+    rows = []
+    for t, df in data.items():
+        try:
+            df = _clean_ohlc(df, daily=True)
+            rows.append({"Ticker": t, "Stock": short_name(t), "Price": float(df["Close"].iloc[-1]),
+                         "Turnover": float((df["Close"] * df["Volume"]).tail(5).mean())})
+        except Exception:
+            pass
+    if not rows:
+        raise RuntimeError("no rows")
+    return pd.DataFrame(rows)
+
+
+def _rl():
+    return st.session_state.get("range_label", "")
+
+
+def apply_price_range(tickers):
+    """Shows the price-range picker. Returns the (possibly filtered) tickers, or None to stop."""
+    st.markdown("**💰 Price range**")
+    c1, c2, c3 = st.columns([2, 1, 1])
+    preset = c1.selectbox("Search only stocks priced", list(PRICE_PRESETS.keys()), key="s_price_preset",
+                          help="Uses each stock's latest closing price")
+    rng = PRICE_PRESETS[preset]
+    if rng == "custom":
+        lo = c2.number_input("From (₹)", 0.0, 1e7, 100.0, 50.0, key="s_price_lo")
+        hi = c3.number_input("To (₹)", 0.0, 1e7, 1000.0, 50.0, key="s_price_hi")
+        if hi < lo:
+            st.warning("'To' price must be higher than 'From' price.")
+            return None
+    elif rng is None:
+        if len(tickers) <= MAX_SCAN:
+            st.session_state["range_label"] = ""
+            return tickers
+        lo, hi = 0.0, 1e12  # no price filter, but keep the scan fast
+    else:
+        lo, hi = rng
+
+    try:
+        pr = fetch_last_prices(tickers)
+    except Exception:
+        st.error("Could not check prices. Check your connection and press 'Refresh data' in the sidebar.")
+        return None
+    sel = pr[(pr["Price"] >= lo) & (pr["Price"] <= hi)].sort_values("Turnover", ascending=False)
+    hi_txt = "no upper limit" if hi >= 1e11 else f"₹{hi:,.0f}"
+    if rng is None:
+        st.session_state["range_label"] = ""
+    else:
+        st.session_state["range_label"] = f" (priced ₹{lo:,.0f} to {hi_txt})" if hi < 1e11 else f" (priced above ₹{lo:,.0f})"
+    if sel.empty:
+        st.warning("No stock in this list is priced in that range. Try another range or the wider NSE list.")
+        return None
+    note = (f"{len(sel)} stocks in this list." if rng is None
+            else f"Found **{len(sel)}** stocks priced between ₹{lo:,.0f} and {hi_txt}.")
+    if len(sel) > MAX_SCAN:
+        note += f" Scanning the {MAX_SCAN} most actively traded ones to keep it fast."
+        sel = sel.head(MAX_SCAN)
+    st.info(note)
+    with st.expander("See the stocks in this price range"):
+        st.dataframe(sel[["Stock", "Price"]], hide_index=True, use_container_width=True,
+                     column_config={"Price": st.column_config.NumberColumn(format="%.2f")})
+    return tuple(sel["Ticker"])
+
+
+# ======================= SCANNER PAGE =======================
+def _go_analyze(sel_key):
+    st.session_state["ticker_in"] = st.session_state[sel_key]
+    st.session_state["page_sel"] = PAGE_ANALYZE
+
+
+def _analyze_jump(df, key):
+    if df.empty:
+        return
+    c1, c2 = st.columns([3, 1])
+    c1.selectbox("Open a stock in the detailed analysis", df["Ticker"].tolist(), key=key,
+                 format_func=short_name)
+    c2.write("")
+    c2.write("")
+    c2.button("Analyze this stock →", key=key + "_btn", on_click=_go_analyze, args=(key,))
+
+
+def _pick_cards(df, kind):
+    cols = st.columns(3)
+    for i, (_, r) in enumerate(df.head(3).iterrows()):
+        if kind == "intraday":
+            color = "#22c55e" if r["Action"] == "BUY" else "#ef4444"
+            pcard(cols[i], ("🥇 BEST PICK" if i == 0 else f"🏆 PICK #{i + 1}"), f"{r['Stock']}: {r['Action']}",
+                  f"Price {r['Price']:,.2f} | Signal {r['Score']:+.1f} | Past win rate {r['Win rate (%)']:.0f}% | "
+                  f"Past return {r['Backtest return (%)']:+.1f}%", color)
+        else:
+            pcard(cols[i], ("🥇 BEST PICK" if i == 0 else f"🏆 PICK #{i + 1}"), f"{r['Stock']}: {r['Rating']}",
+                  f"Score {r['Score']:.0f}/100 | 3-yr growth {r['3-year / yr (%)']:+.0f}% per year | "
+                  f"Worst fall {r['Worst fall (%)']:.0f}%", "#22c55e")
+
+
+def render_scanner():
+    st.title("🔍 Scan & rank many stocks")
+    st.caption("Checks many stocks at once and ranks them. Free Yahoo Finance data. "
+               "Educational only, not SEBI-registered investment advice.")
+
+    u1, u2 = st.columns([1, 2])
+    universe = u1.radio("Which stocks?", ["Nifty 50 (large companies)", "Wider NSE list (~190 stocks, all price ranges)", "My own list"], key="uni")
+    if universe.startswith("Nifty"):
+        tickers = tuple(to_symbol(x) for x in NIFTY50)
+        u2.info(f"{len(tickers)} large NSE companies. The list can change over time, and any symbol that "
+                "fails to load is skipped and shown below the table.")
+    elif universe.startswith("Wider"):
+        tickers = tuple(to_symbol(x) for x in WIDE_LIST)
+        u2.info(f"{len(tickers)} NSE stocks from large to small prices. The list can change over time, and any "
+                "symbol that fails to load is skipped.")
+    else:
+        txt = u2.text_area("Type stock symbols separated by commas (NSE symbols work without .NS)",
+                           "RELIANCE, TCS, INFY, HDFCBANK, ITC, SBIN, LT, TATASTEEL", key="custom_list")
+        tickers = tuple(dict.fromkeys(to_symbol(x) for x in txt.replace("\n", ",").split(",") if x.strip()))[:60]
+        u2.caption(f"{len(tickers)} stocks selected (maximum 60).")
+    if not tickers:
+        st.warning("Add at least one stock symbol.")
+        return
+
+    tickers = apply_price_range(tickers)
+    if tickers is None:
+        return
+
+    horizon = st.radio("📅 Pick a time frame", ["Today", "Tomorrow", "This week", "This month", "This year"],
+                       horizontal=True, key="s_horizon")
+    HOR = {"Tomorrow": 1, "This week": 5, "This month": 21}
+    st.caption({"Today": "Same-day trades: buy and sell before the market closes.",
+                "Tomorrow": "Which stocks are more likely to close higher tomorrow.",
+                "This week": "Which stocks are more likely to be higher in about 5 trading days.",
+                "This month": "Which stocks are more likely to be higher in about 21 trading days.",
+                "This year": "Which stocks look best for the coming year and beyond."}[horizon])
+
+    # ---------------- Intraday ----------------
+    if horizon == "Today":
+        st.markdown("Finds stocks where the intraday method **made money over the last ~2 months** and "
+                    "shows which ones have a **BUY or SELL signal right now**.")
+        a, b, c = st.columns(3)
+        interval = a.selectbox("Candle size", ["15m", "5m"], key="s_iv")
+        thr = b.slider("Signal strictness", 2.5, 4.5, 3.0, 0.5, key="s_thr")
+        cost = c.number_input("Round-trip cost (%)", 0.0, 1.0, 0.06, 0.01, key="s_cost")
+        if st.button("🔍 Scan intraday now", type="primary", key="go_i"):
+            st.session_state["scan_i"] = True
+        if st.session_state.get("scan_i"):
+            try:
+                df, failed = scan_intraday(tickers, interval, float(thr), float(cost))
+            except Exception:
+                st.error("Could not download data for these stocks. Check your connection and press "
+                         "'Refresh data' in the sidebar, then scan again.")
+                df = None
+            if df is not None:
+                df = df.copy()
+                df["_pick"] = df["Profitable"] & (df["Action"] != "WAIT")
+                sort_by = st.radio("Rank by", ["Best picks (profitable + signal now)", "Most profitable history",
+                                               "Strongest signal now", "Today's biggest movers"],
+                                   horizontal=True, key="s_sort_i")
+                only_p = st.checkbox("Show only stocks that were profitable", value=False, key="s_only_i")
+                if only_p:
+                    df = df[df["Profitable"]]
+                if sort_by.startswith("Best"):
+                    df = df.sort_values(["_pick", "Backtest return (%)"], ascending=[False, False], na_position="last")
+                elif sort_by.startswith("Most"):
+                    df = df.sort_values("Backtest return (%)", ascending=False, na_position="last")
+                elif sort_by.startswith("Strongest"):
+                    df = df.assign(_abs=df["Score"].abs()).sort_values("_abs", ascending=False)
+                else:
+                    df = df.assign(_abs=df["Today (%)"].abs()).sort_values("_abs", ascending=False)
+
+                picks = df[df["_pick"]].sort_values("Backtest return (%)", ascending=False)
+                st.subheader(f"🏆 Top picks right now{_rl()}")
+                if picks.empty:
+                    st.warning("No stock has both a profitable history and a clear signal right now. "
+                               "Waiting is a valid choice. Scan again after the next candles.")
+                else:
+                    _pick_cards(picks, "intraday")
+                    st.caption("A pick = the method made money on this stock in the past AND there is a "
+                               "BUY / SELL (SHORT) signal now. Always use the stop-loss from the detailed analysis.")
+
+                def verdict(r):
+                    if r["Trades"] < 10:
+                        return "⚠️ Too few trades"
+                    return "✅ Profitable" if r["Profitable"] else "❌ Lost / weak"
+
+                show = df.copy()
+                show["Signal now"] = show["Action"].map({"BUY": "🟢 BUY", "WAIT": "🟡 WAIT", "SELL (SHORT)": "🔴 SELL (SHORT)"})
+                show["Past result"] = show.apply(verdict, axis=1)
+                show = show[["Stock", "Price", "Today (%)", "Signal now", "Score", "Past result", "Trades",
+                             "Win rate (%)", "Avg per trade (%)", "Backtest return (%)", "Profit factor",
+                             "2-month move (%)", "Ticker"]]
+                st.subheader("All stocks")
+                st.dataframe(show.drop(columns=["Ticker"]), hide_index=True, use_container_width=True,
+                             column_config={
+                                 "Price": st.column_config.NumberColumn(format="%.2f"),
+                                 "Today (%)": st.column_config.NumberColumn(format="%.2f"),
+                                 "Score": st.column_config.NumberColumn(format="%.1f", help="Signal strength. +3 or more = BUY, -3 or less = SELL (SHORT)"),
+                                 "Win rate (%)": st.column_config.NumberColumn(format="%.0f"),
+                                 "Avg per trade (%)": st.column_config.NumberColumn(format="%.2f"),
+                                 "Backtest return (%)": st.column_config.NumberColumn(format="%.1f", help="Total return of the method over ~2 months after costs"),
+                                 "Profit factor": st.column_config.NumberColumn(format="%.2f", help="Total profit divided by total loss. Above 1.2 is decent."),
+                                 "2-month move (%)": st.column_config.NumberColumn(format="%.1f", help="How much the stock price itself moved"),
+                             })
+                if failed:
+                    st.caption("Skipped (could not load): " + ", ".join(short_name(x) for x in failed))
+                _analyze_jump(df, "jump_i")
+                st.caption("Past results use only about 2 months of Yahoo intraday data, so they are a small sample "
+                           "and do not guarantee future profit.")
+
+    # ---------------- Long-term ----------------
+    elif horizon == "This year":
+        st.markdown("Ranks stocks for **this year and the years beyond** using growth, trend, risk and (optionally) company quality.")
+        with_f = st.checkbox("Include company quality (profit, debt, valuation). Slower, and Yahoo may not "
+                             "return it for every stock.", value=False, key="s_fund")
+        if st.button("🔍 Scan long-term now", type="primary", key="go_l"):
+            st.session_state["scan_l"] = True
+        if st.session_state.get("scan_l"):
+            try:
+                dl, failed_l = scan_longterm(tickers, bool(with_f))
+            except Exception:
+                st.error("Could not download data for these stocks. Check your connection and press "
+                         "'Refresh data' in the sidebar, then scan again.")
+                dl = None
+            if dl is not None:
+                dl = dl.copy()
+                f1, f2 = st.columns(2)
+                sort_l = f1.selectbox("Rank by", ["Best overall score", "Highest 5-year growth", "Highest 3-year growth",
+                                                  "Lowest risk (smallest worst fall)", "Closest to its high"],
+                                      key="s_sort_l")
+                show_f = f2.selectbox("Show", ["All stocks", "Only ACCUMULATE", "Only stocks that beat Nifty (1y)",
+                                               "Only stocks above 200-day average"], key="s_show_l")
+                if show_f == "Only ACCUMULATE":
+                    dl = dl[dl["Rating"] == "ACCUMULATE"]
+                elif show_f.startswith("Only stocks that beat"):
+                    dl = dl[dl["Beat Nifty (1y)"] == "Yes"]
+                elif show_f.startswith("Only stocks above"):
+                    dl = dl[dl["Above 200-day avg"] == "Yes"]
+                order = {"Best overall score": ("Score", False), "Highest 5-year growth": ("5-year / yr (%)", False),
+                         "Highest 3-year growth": ("3-year / yr (%)", False),
+                         "Lowest risk (smallest worst fall)": ("Worst fall (%)", False),
+                         "Closest to its high": ("Below high (%)", False)}[sort_l]
+                dl = dl.sort_values(order[0], ascending=order[1], na_position="last")
+
+                st.subheader(f"🏆 Top long-term picks{_rl()}")
+                top = dl[dl["Rating"] == "ACCUMULATE"].sort_values("Score", ascending=False)
+                if top.empty:
+                    st.warning("No stock earned an ACCUMULATE rating in this list right now. "
+                               "Check the HOLD stocks below, or turn on company quality for a fuller picture.")
+                else:
+                    _pick_cards(top, "long")
+
+                sym = "₹"
+                show = dl.copy()
+                show["Rating"] = show["Rating"].map({"ACCUMULATE": "🟢 ACCUMULATE", "HOLD": "🟡 HOLD", "AVOID": "🔴 AVOID"})
+                show["1 lakh grew to"] = show["1 lakh grew to"].map(lambda x: "n/a" if pd.isna(x) else f"{sym}{x:,.0f}")
+                st.subheader("All stocks")
+                st.dataframe(show[["Stock", "Price", "Rating", "Score", "1-year (%)", "3-year / yr (%)",
+                                   "5-year / yr (%)", "1 lakh grew to", "Worst fall (%)", "Below high (%)",
+                                   "Above 200-day avg", "Beat Nifty (1y)", "Past 1-yr hit rate (%)", "Past median 1-yr (%)"]],
+                             hide_index=True, use_container_width=True,
+                             column_config={
+                                 "Price": st.column_config.NumberColumn(format="%.2f"),
+                                 "Score": st.column_config.NumberColumn(format="%.0f", help="0 to 100. Higher is better."),
+                                 "1-year (%)": st.column_config.NumberColumn(format="%.1f"),
+                                 "3-year / yr (%)": st.column_config.NumberColumn(format="%.1f"),
+                                 "5-year / yr (%)": st.column_config.NumberColumn(format="%.1f"),
+                                 "1 lakh grew to": st.column_config.TextColumn(help="What ₹1,00,000 invested 5 years ago is worth now"),
+                                 "Worst fall (%)": st.column_config.NumberColumn(format="%.0f", help="Biggest peak-to-bottom drop"),
+                                 "Below high (%)": st.column_config.NumberColumn(format="%.0f"),
+                                 "Past 1-yr hit rate (%)": st.column_config.NumberColumn(format="%.0f", help="How often this stock was higher after any 1-year period in the past"),
+                                 "Past median 1-yr (%)": st.column_config.NumberColumn(format="%.0f", help="Typical 1-year return in the past"),
+                             })
+                if failed_l:
+                    st.caption("Skipped (could not load): " + ", ".join(short_name(x) for x in failed_l))
+                if not with_f:
+                    st.caption("Ratings here use price trend and growth only. Turn on company quality for profit, debt and valuation checks.")
+                _analyze_jump(dl, "jump_l")
+                st.caption("Past growth does not guarantee future returns. Spread money across several good companies.")
+
+    else:
+        _render_horizon_scan(tickers, horizon, HOR[horizon])
+
+
+# ======================= HORIZON SCANNER (TOMORROW / WEEK / MONTH) =======================
+@st.cache_data(ttl=1800, show_spinner="Scanning stocks and training models, this can take a few minutes...")
+def scan_horizon(tickers: tuple, h: int):
+    """For each stock: chance that the close is higher h trading days from now."""
+    data = _split_batch(_batch_download(tickers, period="5y", interval="1d"), tickers)
+    if not data:
+        raise RuntimeError("no data")
+    ctx, _, _ = safe_context(5)
+    rows, failed = [], []
+    for t in tickers:
+        try:
+            px = _clean_ohlc(data[t], daily=True)
+            if len(px) < 400:
+                raise ValueError("too short")
+            d = build_features(px, ctx)
+            d["target"] = (d["Close"].shift(-h) > d["Close"]).astype(int)
+            feats = feature_list(d)
+            alld = d.dropna(subset=feats)
+            hist = alld.iloc[:-h]  # last h rows have no known outcome yet
+            split = int(len(hist) * 0.8)
+            train, test = hist.iloc[:max(split - h, 50)], hist.iloc[split:]  # gap avoids overlap leakage
+            ms = make_models()
+            for m in ms:
+                m.fit(train[feats].values, train["target"].values)
+            p_test = ensemble_proba(ms, test[feats].values)
+            acc = accuracy_score(test["target"].values, (p_test >= 0.5).astype(int))
+            base = max(test["target"].mean(), 1 - test["target"].mean())
+            final = make_models()
+            for m in final:
+                m.fit(hist[feats].values, hist["target"].values)
+            last = alld.iloc[-1]
+            prob_up = float(ensemble_proba(final, alld[feats].iloc[[-1]].values)[0])
+            beats = bool(acc > base + 0.015)
+            plan = trade_plan(last, prob_up, beats, 0.0)
+            price = float(last["Close"])
+            move = float(last["atr_pct"]) * np.sqrt(h)  # typical move over h days
+            if beats and prob_up >= 0.55:
+                outlook = "LIKELY UP"
+            elif beats and prob_up <= 0.45:
+                outlook = "LIKELY DOWN"
+            else:
+                outlook = "UNCLEAR"
+            c = px["Close"]
+            rows.append({"Ticker": t, "Stock": short_name(t), "Price": price, "Outlook": outlook,
+                         "Chance of rising (%)": prob_up * 100, "Beats guessing": "Yes" if beats else "No",
+                         "Model accuracy (%)": acc * 100, "Guess baseline (%)": base * 100,
+                         "Past hit rate (%)": float((c.shift(-h) > c).dropna().mean() * 100),
+                         "Past median move (%)": float(c.pct_change(h).median() * 100),
+                         "Typical move (+/- %)": move * 100,
+                         "Plan": plan["action"], "Plan score": plan["score"],
+                         "Stop-loss": price - 1.5 * move * price, "Target 1": price + 2 * move * price,
+                         "Target 2": price + 3 * move * price})
+        except Exception:
+            failed.append(t)
+    if not rows:
+        raise RuntimeError("no rows")
+    return pd.DataFrame(rows), failed
+
+
+def _render_horizon_scan(tickers, label, h):
+    question = {1: "close **higher tomorrow** than today's close",
+                5: "be **higher 5 trading days from now** (about one week)",
+                21: "be **higher 21 trading days from now** (about one month)"}[h]
+    st.markdown(f"For every stock, a model learns from 5 years of prices and market data and estimates the chance "
+                f"it will {question}. Stocks are then ranked. The model is tested on days it had never seen, and a "
+                "stock only gets LIKELY UP / LIKELY DOWN if the model **beats plain guessing** on that stock.")
+    if st.button(f"🔍 Scan for {label.lower()} now", type="primary", key=f"go_h{h}"):
+        st.session_state[f"scan_h{h}"] = True
+    if not st.session_state.get(f"scan_h{h}"):
+        return
+    try:
+        df, failed = scan_horizon(tickers, h)
+    except Exception:
+        st.error("Could not download data for these stocks. Check your connection and press "
+                 "'Refresh data' in the sidebar, then scan again.")
+        return
+    df = df.copy()
+    sort_by = st.radio("Rank by", ["Best picks (likely up)", "Highest chance of rising",
+                                   "Most likely to fall (to avoid)", "Biggest typical move"],
+                       horizontal=True, key=f"s_sort_h{h}")
+    show_f = st.selectbox("Show", ["All stocks", "Only LIKELY UP", "Only LIKELY DOWN"], key=f"s_show_h{h}")
+    if show_f == "Only LIKELY UP":
+        df = df[df["Outlook"] == "LIKELY UP"]
+    elif show_f == "Only LIKELY DOWN":
+        df = df[df["Outlook"] == "LIKELY DOWN"]
+    if sort_by.startswith("Best"):
+        df = df.assign(_k=(df["Outlook"] == "LIKELY UP").astype(int)).sort_values(
+            ["_k", "Chance of rising (%)"], ascending=[False, False])
+    elif sort_by.startswith("Highest"):
+        df = df.sort_values("Chance of rising (%)", ascending=False)
+    elif sort_by.startswith("Most likely"):
+        df = df.sort_values("Chance of rising (%)", ascending=True)
+    else:
+        df = df.sort_values("Typical move (+/- %)", ascending=False)
+
+    st.subheader(f"🏆 Top picks for {label.lower()}{_rl()}")
+    picks = df[df["Outlook"] == "LIKELY UP"].sort_values("Chance of rising (%)", ascending=False)
+    if picks.empty:
+        st.warning("No stock has a trustworthy 'likely up' reading right now. Waiting is a valid choice.")
+    else:
+        cols = st.columns(3)
+        for i, (_, r) in enumerate(picks.head(3).iterrows()):
+            pcard(cols[i], ("🥇 BEST PICK" if i == 0 else f"🏆 PICK #{i + 1}"), f"{r['Stock']}: {r['Chance of rising (%)']:.0f}% chance up",
+                  f"Price ₹{r['Price']:,.2f} | Stop-loss ₹{r['Stop-loss']:,.2f} | Target ₹{r['Target 1']:,.2f} | "
+                  f"Past accuracy {r['Model accuracy (%)']:.0f}% vs guessing {r['Guess baseline (%)']:.0f}%", "#22c55e")
+
+    show = df.copy()
+    show["Outlook"] = show["Outlook"].map({"LIKELY UP": "🟢 LIKELY UP", "LIKELY DOWN": "🔴 LIKELY DOWN",
+                                           "UNCLEAR": "🟡 UNCLEAR"})
+    show["Plan"] = show["Plan"].map({"BUY": "🟢 BUY", "WAIT": "🟡 WAIT", "SELL / AVOID": "🔴 SELL / AVOID"})
+    st.subheader("All stocks")
+    st.dataframe(show[["Stock", "Price", "Outlook", "Chance of rising (%)", "Beats guessing", "Model accuracy (%)",
+                       "Guess baseline (%)", "Past hit rate (%)", "Typical move (+/- %)", "Plan", "Stop-loss",
+                       "Target 1", "Target 2"]],
+                 hide_index=True, use_container_width=True,
+                 column_config={
+                     "Price": st.column_config.NumberColumn(format="%.2f"),
+                     "Chance of rising (%)": st.column_config.NumberColumn(format="%.0f", help="Model's estimate. 50 means no idea."),
+                     "Model accuracy (%)": st.column_config.NumberColumn(format="%.0f", help="How often the model was right on days it had not seen"),
+                     "Guess baseline (%)": st.column_config.NumberColumn(format="%.0f", help="Accuracy of always guessing the more common direction"),
+                     "Past hit rate (%)": st.column_config.NumberColumn(format="%.0f", help="How often this stock rose over this period in the past"),
+                     "Typical move (+/- %)": st.column_config.NumberColumn(format="%.1f", help="Usual size of the price swing over this period"),
+                     "Stop-loss": st.column_config.NumberColumn(format="%.2f"),
+                     "Target 1": st.column_config.NumberColumn(format="%.2f"),
+                     "Target 2": st.column_config.NumberColumn(format="%.2f"),
+                 })
+    if failed:
+        st.caption("Skipped (could not load): " + ", ".join(short_name(x) for x in failed))
+    _analyze_jump(df, f"jump_h{h}")
+    st.caption("Predicting prices is hard: a model that is right 55% of the time is already good. "
+               "Always use a stop-loss. Not SEBI-registered investment advice.")
+
+
 # ======================= MAIN LAYOUT =======================
 ui_html(CSS)
-st.title("📈 Stock Analysis Dashboard v6")
-st.caption("Free data: Yahoo Finance + Google News. Educational only, not financial advice.")
 
 with st.sidebar:
-    ticker = st.text_input("Ticker", "RELIANCE.NS").strip().upper()
+    page = st.radio("Page", [PAGE_ANALYZE, PAGE_SCAN], key="page_sel")
+    st.divider()
+    ticker = st.text_input("Ticker (for detailed analysis)", "RELIANCE.NS", key="ticker_in").strip().upper()
     name = st.text_input("Company name for news", ticker.split(".")[0])
     years = st.slider("History for Short-term tab (years)", 2, 10, 5)
     cost_pct = st.number_input("Short-term round-trip cost (%)", 0.0, 2.0, 0.20, 0.05,
@@ -1380,12 +1988,20 @@ with st.sidebar:
         st.rerun()
     st.caption("Examples: TCS.NS, INFY.NS, HDFCBANK.NS, 500325.BO, ^NSEI (Nifty 50)")
 
-tab_i, tab_s, tab_l = st.tabs(["⚡ Intraday (same day)", "📅 Short-term (1-5 days)", "🌱 Long-term (3+ years)"])
-for tab, fn, args in [(tab_i, render_intraday, (ticker, name)),
-                      (tab_s, render_swing, (ticker, years, name, cost_pct)),
-                      (tab_l, render_longterm, (ticker, name))]:
-    with tab:
-        try:
-            fn(*args)
-        except Exception as e:
-            st.error(f"Something went wrong in this section: {e}")
+if page == PAGE_SCAN:
+    try:
+        render_scanner()
+    except Exception as e:
+        st.error(f"Something went wrong on this page: {e}")
+else:
+    st.title("📈 Stock Analysis Dashboard v9")
+    st.caption("Free data: Yahoo Finance + Google News. Educational only, not financial advice.")
+    tab_i, tab_s, tab_l = st.tabs(["⚡ Intraday (same day)", "📅 Short-term (1-5 days)", "🌱 Long-term (3+ years)"])
+    for tab, fn, args in [(tab_i, render_intraday, (ticker, name)),
+                          (tab_s, render_swing, (ticker, years, name, cost_pct)),
+                          (tab_l, render_longterm, (ticker, name))]:
+        with tab:
+            try:
+                fn(*args)
+            except Exception as e:
+                st.error(f"Something went wrong in this section: {e}")
